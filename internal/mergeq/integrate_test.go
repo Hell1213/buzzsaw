@@ -279,6 +279,19 @@ func (l *flakyLand) FastForward(ctx context.Context, trunk, sha string) error {
 	return l.Forge.FastForward(ctx, trunk, sha)
 }
 
+// wantLanded checks that head reached the trunk in one integration that took
+// the given number of builds.
+func wantLanded(t *testing.T, f *fake.Forge, g *mergeq.Integrator, head string, builds int) {
+	t.Helper()
+	trunk, _ := f.BaseTip(context.Background(), base)
+	if !f.Contains(trunk, head) {
+		t.Fatal("the lane tip never reached the trunk")
+	}
+	if st := g.Stats(); st.Builds != builds || st.Integrations != 1 {
+		t.Fatalf("builds %d integrations %d, want %d and 1", st.Builds, st.Integrations, builds)
+	}
+}
+
 // A landing that fails for a transient reason must be retried with the green
 // build in hand, not abandoned: abandoning it leaks the temp branch and spends
 // a second CI build on the same tips.
@@ -304,14 +317,56 @@ func TestIntegratorRetriesLandingWithoutRebuilding(t *testing.T) {
 	if err := g.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	trunk, _ := f.BaseTip(ctx, base)
-	if !f.Contains(trunk, head) {
-		t.Fatal("the lane tip never reached the trunk")
-	}
-	if st := g.Stats(); st.Builds != 1 || st.Integrations != 1 {
-		t.Fatalf("builds %d integrations %d, want 1 and 1", st.Builds, st.Integrations)
-	}
+	wantLanded(t, f, g, head, 1)
 	if _, ok := f.RefSHA("buzzsaw/integrate/thisrun-1"); ok {
 		t.Fatal("the integration branch was left behind")
 	}
+}
+
+// racedLand pushes to the trunk just before the first landing, as someone
+// merging by hand while the integration build runs does.
+type racedLand struct {
+	*fake.Forge
+	raced bool
+}
+
+func (l *racedLand) FastForward(ctx context.Context, trunk, sha string) error {
+	if !l.raced {
+		l.raced = true
+		l.ExternalPush(trunk, map[string]string{"hotfix": "y"})
+	}
+	return l.Forge.FastForward(ctx, trunk, sha)
+}
+
+// A green build whose trunk moved can never land: it must be dropped, its
+// temp branch deleted, and the lanes rebuilt on the new trunk.
+func TestIntegratorRebuildsWhenTrunkMovesBeforeLanding(t *testing.T) {
+	f, c, defs := laneSetup(1)
+	head := f.AddPR(1, defs[0].Base, map[string]string{"a/f1": "x"}, 0)
+	if _, ok := f.MergeInto(defs[0].Base, head); !ok {
+		t.Fatal("cannot move the lane tip")
+	}
+	g, err := mergeq.NewIntegrator(&racedLand{Forge: f}, defs, mergeq.IntegratorConfig{
+		Trunk: base, Now: c.now, RunID: "thisrun"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := g.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.t = c.t.Add(time.Hour) // let the fake CI finish
+	if err := g.Tick(ctx); err != nil {
+		t.Fatalf("a moved trunk is not a tick error: %v", err)
+	}
+	if _, ok := f.RefSHA("buzzsaw/integrate/thisrun-1"); ok {
+		t.Fatal("the stale integration branch was left behind")
+	}
+	for i := 0; i < 2; i++ { // rebuild, then land
+		if err := g.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		c.t = c.t.Add(time.Hour)
+	}
+	wantLanded(t, f, g, head, 2)
 }
