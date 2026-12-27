@@ -232,7 +232,20 @@ func (q *queueFlags) options(dry bool) forges.Options {
 	}
 	return forges.Options{Forge: q.forgeName, Repo: q.repo, APIURL: q.apiURL, Token: os.Getenv(env), DryRun: dry,
 		Labels:          q.labels,
-		ExcludeBranches: split(q.exclude), AllowForks: q.allowForks, Log: oplog.Warnf, ListCacheTTL: q.listCache, GitMerge: q.gitMerge}
+		ExcludeBranches: q.excludeBranches(), AllowForks: q.allowForks, Log: oplog.Warnf, ListCacheTTL: q.listCache, GitMerge: q.gitMerge}
+}
+
+// excludeBranches wires -exclude-branches into the adapter options. The
+// GitHub adapter reads a nil list as "use the default prefixes" and an empty
+// non-nil slice as "exclude nothing" (github.Config), so a value the operator
+// set must never collapse back to nil, which split does for values with no
+// non-empty parts ("" or ","). The flag's default is the default prefix
+// list, so an unset flag still passes the defaults through.
+func (q *queueFlags) excludeBranches() []string {
+	if prefixes := split(q.exclude); prefixes != nil {
+		return prefixes
+	}
+	return []string{}
 }
 
 // queueConfig applies -tier, then explicit -batch, -depth and -lanes, then the
